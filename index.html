@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title id="docTitle">Pocket OS v8.1</title>
+<title id="docTitle">Pocket OS Beta v0.1.0</title>
 <link rel="manifest" href="./manifest.json">
 <link id="docFavicon" rel="icon" href="data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><text y='.9em' font-size='90'>💠</text></svg>">
 <link rel="stylesheet" href="./style.css">
@@ -38,7 +38,19 @@ x = (-b ± √(b² - 4ac)) / 2a
   <p style="color:#6b7280; font-size:12px; margin-top:16px;">(Trigger Panic Key again to return)</p>
 </div>
 
+<div id="spotlightWrap" onclick="if(event.target.id==='spotlightWrap') closeSpotlight()">
+  <div class="spot-box">
+    <div class="spot-top">
+      <span style="font-size:18px;">🔍</span>
+      <input type="text" id="spotInput" placeholder="Search apps, 300+ games, Drive:\ files, bookmarks, or type math..." oninput="renderSpotlight()" onkeydown="handleSpotlightKey(event)">
+      <span style="font-size:11px; color:#64748b;">ESC</span>
+    </div>
+    <div id="spotResults"></div>
+  </div>
+</div>
+
 <div id="desktop" onclick="closeMenus()" oncontextmenu="openCtx(event)">
+  <canvas id="liveBgCanvas"></canvas>
   <div id="snapGhost"></div>
   <div id="winSnapGhost"></div>
   <div id="deskWidget">
@@ -49,13 +61,13 @@ x = (-b ± √(b² - 4ac)) / 2a
 </div>
 
 <div id="ctxMenu">
-  <div class="ctx-item" onclick="openDriveExplorer(); closeMenus()">💾 Drive Explorer (Drive:\)</div>
+  <div class="ctx-item" onclick="openSpotlight(); closeMenus()">🔍 Spotlight Search (Alt+Space)</div>
+  <div class="ctx-item" onclick="openDriveExplorer(); closeMenus()">💾 OS Drive Explorer (OS:\)</div>
   <div class="ctx-item" onclick="openLauncher(); closeMenus()">🚀 App &amp; Game Hub</div>
   <div class="ctx-item" onclick="openEmulator(); closeMenus()">🕹️ Retro Console Emulator</div>
   <div class="ctx-item" onclick="openMedia(); closeMenus()">🎬 Pocket Theater</div>
   <div class="ctx-item" onclick="openSandbox(); closeMenus()">⚡ Multi-File Code/MD IDE</div>
-  <div class="ctx-item" onclick="openNotes(); closeMenus()">📝 Multi-Tab Notepad</div>
-  <div class="ctx-item" onclick="openSettings(); closeMenus()">⚙️ Settings &amp; Backup</div>
+  <div class="ctx-item" onclick="openSettings(); closeMenus()">⚙️ Settings &amp; Taskbar</div>
   <div class="ctx-item" onclick="toggleWidget(); closeMenus()">🕒 Toggle Desktop Widget</div>
   <div class="ctx-item" onclick="resetIconPositions(); closeMenus()">🔄 Reset Icon Grid</div>
   <div class="ctx-item" onclick="lockOS(); closeMenus()">🔒 Lock Screen</div>
@@ -66,10 +78,11 @@ x = (-b ± √(b² - 4ac)) / 2a
     <div id="smAvatar" style="font-size:24px;">🧑‍💻</div>
     <div>
       <div id="smName" style="font-weight:700; font-size:13.5px;">User</div>
-      <div style="font-size:11px; color:#94a3b8;">Pocket OS v8.1</div>
+      <div style="font-size:11px; color:#94a3b8;">Pocket OS Beta v0.1.0</div>
     </div>
   </div>
-  <div class="sm-item" onclick="openDriveExplorer(); closeMenus()">💾 Drive Explorer (Drive:\)</div>
+  <div class="sm-item" onclick="openSpotlight(); closeMenus()">🔍 Spotlight Search (Alt + Space)</div>
+  <div class="sm-item" onclick="openDriveExplorer(); closeMenus()">💾 OS Drive Explorer (OS:\)</div>
   <div class="sm-item" onclick="openLauncher(); closeMenus()">🚀 App &amp; Game Hub</div>
   <div class="sm-item" onclick="openEmulator(); closeMenus()">🕹️ Retro Console Emulator</div>
   <div class="sm-item" onclick="openMedia(); closeMenus()">🎬 Pocket Theater (Tab / YT / Drive)</div>
@@ -83,27 +96,34 @@ x = (-b ± √(b² - 4ac)) / 2a
   <div class="sm-item" onclick="openTimer(); closeMenus()">⏱️ Pomodoro Timer</div>
   <div class="sm-item" onclick="openMonitor(); closeMenus()">📊 System Monitor</div>
   <div class="sm-item" onclick="openTerminal(); closeMenus()">💻 Terminal</div>
-  <div class="sm-item" onclick="openSettings(); closeMenus()">⚙️ Settings &amp; Backup</div>
+  <div class="sm-item" onclick="openSettings(); closeMenus()">⚙️ Settings &amp; Taskbar</div>
   <div style="height:1px; background:#333; margin:4px 0;"></div>
   <div class="sm-item" onclick="lockOS(); closeMenus()">🔒 Lock Screen (Alt + L)</div>
   <div class="sm-item" style="color:#fbbf24;" onclick="togglePanic(); closeMenus()">🛡️ Panic Cover</div>
 </div>
 
-<div class="taskbar">
+<div class="taskbar" oncontextmenu="event.preventDefault(); openSettings();">
   <button class="start-btn" onclick="toggleStart(event)">❖ Start</button>
-  <button id="driveStatusBtn" class="tray-btn" title="Mount Local/USB Drive Folder" onclick="mountLocalDrive()">💾 Mount Drive</button>
+  <button id="tb_spot" class="tray-btn" title="Spotlight Search (Alt + Space)" onclick="openSpotlight()">🔍</button>
+  <div id="tb_ws" class="ws-bar" title="Virtual Workspaces (Alt + 1/2/3)">
+    <button id="wsBtn_1" class="ws-btn active" onclick="switchWorkspace(1)">1</button>
+    <button id="wsBtn_2" class="ws-btn" onclick="switchWorkspace(2)">2</button>
+    <button id="wsBtn_3" class="ws-btn" onclick="switchWorkspace(3)">3</button>
+  </div>
+  <button id="driveStatusBtn" class="tray-btn" title="Mount OS Folder" onclick="mountLocalDrive()">💾 Mount OS</button>
   <div id="taskList"></div>
-  <button class="tray-btn" title="Drive Explorer" onclick="openDriveExplorer()">📁</button>
-  <button class="tray-btn" title="Retro Emulator" onclick="openEmulator()">🕹️</button>
-  <button class="tray-btn" title="Pocket Theater" onclick="openMedia()">🎬</button>
-  <button class="tray-btn" title="Settings &amp; Profile" onclick="openSettings()">⚙️</button>
-  <button class="tray-btn" title="Lock Screen (Alt + L)" onclick="lockOS()">🔒</button>
-  <button class="tray-btn" title="Panic Cover" onclick="togglePanic()">🛡️ Panic</button>
-  <button class="tray-btn" title="Show Desktop" onclick="minimizeAll()">🗕</button>
+  <button id="tb_drive" class="tray-btn" title="OS Drive Explorer" onclick="openDriveExplorer()">📁</button>
+  <button id="tb_emu" class="tray-btn" title="Retro Emulator" onclick="openEmulator()">🕹️</button>
+  <button id="tb_media" class="tray-btn" title="Pocket Theater" onclick="openMedia()">🎬</button>
+  <button id="tb_settings" class="tray-btn" title="Settings &amp; Taskbar" onclick="openSettings()">⚙️</button>
+  <button id="tb_lock" class="tray-btn" title="Lock Screen (Alt + L)" onclick="lockOS()">🔒</button>
+  <button id="tb_panic" class="tray-btn" title="Panic Cover" onclick="togglePanic()">🛡️ Panic</button>
+  <button id="tb_min" class="tray-btn" title="Show Desktop" onclick="minimizeAll()">🗕</button>
   <div id="clock">12:00 PM</div>
 </div>
 
 <input type="file" id="usbImport" accept=".html,.htm,.txt" multiple hidden onchange="handleImport(this.files)">
+<input type="file" id="ffDirImport" webkitdirectory directory multiple hidden onchange="handleFirefoxDirMount(this.files)">
 <input type="file" id="mediaImport" accept="video/*,audio/*" multiple hidden onchange="loadMediaFiles(this.files)">
 <input type="file" id="subImport" accept=".srt,.vtt" hidden onchange="loadSubtitleFile(this.files[0])">
 <input type="file" id="docImport" accept=".txt,.md,.json,.csv,.pdf,image/*" hidden onchange="loadViewerFile(this.files[0])">
@@ -119,6 +139,8 @@ if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
   navigator.serviceWorker.register('./sw.js').catch(() => {});
 }
 loadProfile();
+applyTaskbarPrefs();
+initLiveWallpaper();
 renderDesktopIcons();
 </script>
 </body>
