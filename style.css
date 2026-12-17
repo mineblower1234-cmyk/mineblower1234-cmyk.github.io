@@ -101,7 +101,7 @@ body {
 }
 
 #ctxMenu {
-  position: fixed; width: 210px; background: rgba(20, 23, 29, 0.98);
+  position: fixed; width: 215px; background: rgba(20, 23, 29, 0.98);
   border: 1px solid rgba(255,255,255,0.16); border-radius: 8px; padding: 6px;
   display: none; flex-direction: column; gap: 2px; z-index: 99990; box-shadow: 0 10px 28px rgba(0,0,0,0.75);
 }
@@ -154,6 +154,7 @@ body {
   border-radius: 6px; padding: 5px 9px; font-size: 12px; cursor: pointer;
 }
 .tray-btn:hover { background: rgba(255,255,255,0.18); }
+.tray-btn.mounted { background: rgba(16, 185, 129, 0.22); border-color: #10b981; color: #6ee7b7; }
 #clock { font-size: 11.5px; color: #cbd5e1; font-family: monospace; padding: 0 4px; text-align: right; line-height: 1.2; }
 
 #startMenu {
@@ -193,6 +194,13 @@ textarea.code-area { flex: 1; background: #121418; color: #f1f5f9; border: none;
 .app-card:hover { border-color: var(--accent); background: #292d38; }
 .card-act { position: absolute; top: 4px; color: #888; font-size: 11px; padding: 2px 4px; border-radius: 4px; }
 .card-act:hover { background: rgba(255,255,255,0.1); color: #fff; }
+
+.drive-row { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid #232730; font-size: 12.5px; cursor: pointer; }
+.drive-row:hover { background: #242934; }
+.md-preview { flex: 1; padding: 16px; overflow-y: auto; background: #0f1116; color: #e2e8f0; line-height: 1.6; user-select: text; }
+.md-preview h1, .md-preview h2, .md-preview h3 { border-bottom: 1px solid #2d3139; padding-bottom: 4px; margin-top: 12px; }
+.md-preview code { background: #1e222b; padding: 2px 5px; border-radius: 4px; font-family: monospace; color: #38bdf8; }
+.ide-console { height: 95px; background: #090b0e; border-top: 1px solid #2d3139; font-family: monospace; font-size: 11.5px; padding: 6px 10px; overflow-y: auto; user-select: text; }
 
 .calc-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 5px; padding: 8px; flex: 1; }
 .calc-grid button { background: #2a2e37; color: #fff; border: none; border-radius: 5px; font-size: 14px; cursor: pointer; }
