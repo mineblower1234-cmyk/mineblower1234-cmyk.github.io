@@ -1,4 +1,5 @@
 let zCounter = 10, windows = {}, activeWinId = null, db = null, currentWpUrl = null;
+let driveRootHandle = null, savedDriveHandle = null;
 const GRID_PAD = 16, CELL_W = 94, CELL_H = 94;
 
 function el(tag, attrs, children) {
@@ -40,6 +41,7 @@ req.onsuccess = e => {
   db = e.target.result;
   migrateLegacyApps(() => {
     loadSavedWallpaper();
+    checkSavedDriveHandle();
     if (typeof renderLauncherGrid === 'function') renderLauncherGrid();
     renderDesktopIcons();
   });
@@ -61,6 +63,103 @@ function migrateLegacyApps(done) {
   };
   tx.oncomplete = done;
   tx.onerror = done;
+}
+
+async function mountLocalDrive() {
+  if (!window.showDirectoryPicker) return alert('Directory mounting is not supported in this browser.');
+  try {
+    const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    driveRootHandle = handle;
+    savedDriveHandle = handle;
+    if (db) db.transaction('assets', 'readwrite').objectStore('assets').put({ id: 'drive_handle', handle });
+    updateDriveBadge();
+    if (typeof refreshDriveExplorer === 'function') refreshDriveExplorer();
+    return true;
+  } catch (err) { return false; }
+}
+
+async function ensureDriveReady() {
+  if (driveRootHandle) return true;
+  if (savedDriveHandle) {
+    try {
+      const perm = await savedDriveHandle.requestPermission({ mode: 'readwrite' });
+      if (perm === 'granted') {
+        driveRootHandle = savedDriveHandle;
+        updateDriveBadge();
+        return true;
+      }
+    } catch (e) {}
+  }
+  return await mountLocalDrive();
+}
+
+async function checkSavedDriveHandle() {
+  if (!db) return;
+  db.transaction('assets').objectStore('assets').get('drive_handle').onsuccess = async e => {
+    const rec = e.target.result;
+    if (!rec || !rec.handle) return;
+    savedDriveHandle = rec.handle;
+    try {
+      const perm = await rec.handle.queryPermission({ mode: 'readwrite' });
+      if (perm === 'granted') {
+        driveRootHandle = rec.handle;
+        updateDriveBadge();
+      } else {
+        const btn = document.getElementById('driveStatusBtn');
+        if (btn) {
+          btn.textContent = '💾 Reconnect: ' + rec.handle.name;
+          btn.onclick = async () => {
+            if (await ensureDriveReady() && typeof refreshDriveExplorer === 'function') refreshDriveExplorer();
+          };
+        }
+      }
+    } catch (err) {}
+  };
+}
+
+function updateDriveBadge() {
+  const btn = document.getElementById('driveStatusBtn');
+  if (!btn || !driveRootHandle) return;
+  btn.textContent = '💾 Drive:\\ (' + driveRootHandle.name + ')';
+  btn.classList.add('mounted');
+  btn.onclick = () => openDriveExplorer();
+}
+
+async function resolveDriveFile(relPath) {
+  if (!driveRootHandle) throw new Error('Drive not mounted');
+  const parts = relPath.split('/').filter(Boolean);
+  let dir = driveRootHandle;
+  for (let i = 0; i < parts.length - 1; i++) dir = await dir.getDirectoryHandle(parts[i]);
+  const fh = await dir.getFileHandle(parts[parts.length - 1]);
+  return await fh.getFile();
+}
+
+async function writeDriveFile(subFolder, fileName, data) {
+  if (!driveRootHandle) return false;
+  try {
+    let dir = driveRootHandle;
+    if (subFolder) {
+      for (const seg of subFolder.split('/').filter(Boolean)) dir = await dir.getDirectoryHandle(seg, { create: true });
+    }
+    const fh = await dir.getFileHandle(fileName, { create: true });
+    const writable = await fh.createWritable();
+    await writable.write(data);
+    await writable.close();
+    return true;
+  } catch (err) { return false; }
+}
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', async e => {
+    if (!e.data || e.data.type !== 'VFS_READ' || !e.ports[0]) return;
+    try {
+      const file = await resolveDriveFile(e.data.path);
+      const buffer = await file.arrayBuffer();
+      e.ports[0].postMessage({ buffer, type: file.type }, [buffer]);
+    } catch (err) {
+      e.ports[0].postMessage({ error: err.message || 'Not found' });
+    }
+  });
 }
 
 function loadSavedWallpaper() {
@@ -97,9 +196,7 @@ function lockOS() {
   loadProfile();
   document.querySelectorAll('video, audio').forEach(m => m.pause());
   document.getElementById('lockScreen').classList.add('active');
-  if (localStorage.getItem('pocket_user_pin')) {
-    setTimeout(() => document.getElementById('pinInput').focus(), 50);
-  }
+  if (localStorage.getItem('pocket_user_pin')) setTimeout(() => document.getElementById('pinInput').focus(), 50);
 }
 
 function attemptUnlock() {
@@ -127,22 +224,26 @@ setInterval(() => {
 }, 5000);
 
 const BASE_SHORTCUTS = [
+  { id: 'drive', name: 'Drive Explorer', emoji: '💾', bg: 'linear-gradient(135deg, #10b981, #047857)', fn: () => openDriveExplorer() },
   { id: 'hub', name: 'App & Game Hub', emoji: '🚀', bg: 'linear-gradient(135deg, #0ea5e9, #2563eb)', fn: () => openLauncher() },
+  { id: 'emu', name: 'Retro Emulator', emoji: '🕹️', bg: 'linear-gradient(135deg, #8b5cf6, #5b21b6)', fn: () => openEmulator() },
   { id: 'media', name: 'Pocket Theater', emoji: '🎬', bg: 'linear-gradient(135deg, #f43f5e, #be123c)', fn: () => openMedia() },
-  { id: 'bm', name: 'Bookmarks', emoji: '🔖', bg: 'linear-gradient(135deg, #6366f1, #4338ca)', fn: () => openBookmarks() },
-  { id: 'clip', name: 'Clipboard Vault', emoji: '📋', bg: 'linear-gradient(135deg, #14b8a6, #0d9488)', fn: () => openClipVault() },
-  { id: 'files', name: 'USB Viewer', emoji: '📂', bg: 'linear-gradient(135deg, #eab308, #ca8a04)', fn: () => openFileViewer() },
+  { id: 'code', name: 'Code & MD IDE', emoji: '⚡', bg: 'linear-gradient(135deg, #06b6d4, #0284c7)', fn: () => openSandbox() },
   { id: 'notes', name: 'Notepad', emoji: '📝', bg: 'linear-gradient(135deg, #f59e0b, #d97706)', fn: () => openNotes() },
   { id: 'paint', name: 'Paint Studio', emoji: '🎨', bg: 'linear-gradient(135deg, #ec4899, #9333ea)', fn: () => openPaint() },
-  { id: 'code', name: 'Code Runner', emoji: '⚡', bg: 'linear-gradient(135deg, #06b6d4, #0284c7)', fn: () => openSandbox() },
-  { id: 'calc', name: 'Calculator', emoji: '🧮', bg: 'linear-gradient(135deg, #10b981, #059669)', fn: () => openCalc() },
-  { id: 'timer', name: 'Focus Timer', emoji: '⏱️', bg: 'linear-gradient(135deg, #ef4444, #b91c1c)', fn: () => openTimer() },
+  { id: 'bm', name: 'Bookmarks', emoji: '🔖', bg: 'linear-gradient(135deg, #6366f1, #4338ca)', fn: () => openBookmarks() },
+  { id: 'clip', name: 'Clipboard Vault', emoji: '📋', bg: 'linear-gradient(135deg, #14b8a6, #0d9488)', fn: () => openClipVault() },
+  { id: 'calc', name: 'Calculator', emoji: '🧮', bg: 'linear-gradient(135deg, #22c55e, #15803d)', fn: () => openCalc() },
   { id: 'monitor', name: 'Task Manager', emoji: '📊', bg: 'linear-gradient(135deg, #3b82f6, #1d4ed8)', fn: () => openMonitor() },
-  { id: 'settings', name: 'Settings', emoji: '⚙️', bg: 'linear-gradient(135deg, #8b5cf6, #6d28d9)', fn: () => openSettings() }
+  { id: 'settings', name: 'Settings', emoji: '⚙️', bg: 'linear-gradient(135deg, #64748b, #334155)', fn: () => openSettings() }
 ];
 
 function getPinnedIds() {
   return JSON.parse(localStorage.getItem('pocket_pinned_apps') || '[]');
+}
+
+function getPinnedDriveFiles() {
+  return JSON.parse(localStorage.getItem('pocket_pinned_drive') || '[]');
 }
 
 function togglePinApp(e, appId) {
@@ -225,6 +326,14 @@ function renderDesktopIcons() {
     desk.appendChild(frag);
   };
 
+  const driveShortcuts = getPinnedDriveFiles().map(df => ({
+    id: 'drv_' + df.path,
+    name: df.name,
+    emoji: df.emoji || '🎮',
+    bg: 'linear-gradient(135deg, #f97316, #c2410c)',
+    fn: () => { if (typeof launchDrivePath === 'function') launchDrivePath(df.path); }
+  }));
+
   const pinnedIds = getPinnedIds();
   if (db && pinnedIds.length) {
     db.transaction('apps_meta').objectStore('apps_meta').getAll().onsuccess = e => {
@@ -237,10 +346,10 @@ function renderDesktopIcons() {
         bg: metaMap[id].bg || 'linear-gradient(135deg, #14b8a6, #0f766e)',
         fn: () => launchAppWin(metaMap[id])
       }));
-      drawList([...BASE_SHORTCUTS, ...pinnedShortcuts]);
+      drawList([...BASE_SHORTCUTS, ...pinnedShortcuts, ...driveShortcuts]);
     };
   } else {
-    drawList(BASE_SHORTCUTS);
+    drawList([...BASE_SHORTCUTS, ...driveShortcuts]);
   }
 }
 
@@ -276,7 +385,7 @@ function togglePanic() {
   const p = document.getElementById('panicScreen');
   const active = p.classList.toggle('active');
   const fakeTab = localStorage.getItem('pocket_panic_tab') || 'Unit 4 Notes - Google Docs';
-  document.title = active ? fakeTab : 'Pocket OS v7.0';
+  document.title = active ? fakeTab : 'Pocket OS v8.1';
   if (active) {
     minimizeAll();
     document.querySelectorAll('video, audio').forEach(m => m.pause());
@@ -302,7 +411,7 @@ window.addEventListener('keydown', e => {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
 
   if (activeWinId === 'calc' && typeof handleCalcBtn === 'function') {
-    if (/^[0-9+\-*/().]$/.test(e.key)) { e.preventDefault(); handleCalcBtn(e.key); }
+    if (e.key.length === 1 && '0123456789+-*/().'.includes(e.key)) { e.preventDefault(); handleCalcBtn(e.key); }
     else if (e.key === 'Enter' || e.key === '=') { e.preventDefault(); handleCalcBtn('EQ'); }
     else if (e.key === 'Backspace') { e.preventDefault(); handleCalcBtn('DEL'); }
     else if (e.key === 'Delete') { e.preventDefault(); handleCalcBtn('CLR'); }
@@ -333,8 +442,8 @@ function openCtx(e) {
   document.getElementById('startMenu').classList.remove('open');
   const m = document.getElementById('ctxMenu');
   m.style.display = 'flex';
-  m.style.left = Math.min(window.innerWidth - 220, e.clientX) + 'px';
-  m.style.top = Math.min(window.innerHeight - 310, e.clientY) + 'px';
+  m.style.left = Math.min(window.innerWidth - 225, e.clientX) + 'px';
+  m.style.top = Math.min(window.innerHeight - 330, e.clientY) + 'px';
 }
 function closeMenus() {
   document.getElementById('startMenu').classList.remove('open');
