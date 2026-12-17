@@ -1,6 +1,9 @@
+// === OS-CORE.JS PART 1 ===
 let zCounter = 10, windows = {}, activeWinId = null, db = null, currentWpUrl = null;
-let driveRootHandle = null, savedDriveHandle = null;
+let driveRootHandle = null, savedDriveHandle = null, ffVirtualFiles = null;
+let currentWorkspace = 1;
 const GRID_PAD = 16, CELL_W = 94, CELL_H = 94;
+const OS_SUBFOLDERS = ['saves', 'websm', 'roms', 'html games'];
 
 function el(tag, attrs, children) {
   const node = document.createElement(tag);
@@ -30,6 +33,7 @@ function snapToGrid(rawX, rawY, deskW, deskH) {
   return { x: GRID_PAD + col * CELL_W, y: GRID_PAD + row * CELL_H };
 }
 
+// IndexedDB v3
 const req = indexedDB.open('PocketOS_DB', 3);
 req.onupgradeneeded = e => {
   const d = e.target.result;
@@ -65,17 +69,51 @@ function migrateLegacyApps(done) {
   tx.onerror = done;
 }
 
+// Auto-Scaffold OS/ Folder Structure: saves, websm, roms, html games
+async function ensureOSStructure(selectedHandle) {
+  let osDir = selectedHandle;
+  if (selectedHandle.name.toLowerCase() !== 'os') {
+    osDir = await selectedHandle.getDirectoryHandle('OS', { create: true });
+  }
+  for (const sub of OS_SUBFOLDERS) {
+    await osDir.getDirectoryHandle(sub, { create: true });
+  }
+  await (await osDir.getDirectoryHandle('saves', { create: true })).getDirectoryHandle('game_saves', { create: true });
+  return osDir;
+}
+
 async function mountLocalDrive() {
-  if (!window.showDirectoryPicker) return alert('Directory mounting is not supported in this browser.');
+  if (!window.showDirectoryPicker) {
+    document.getElementById('ffDirImport').click();
+    return false;
+  }
   try {
-    const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
-    driveRootHandle = handle;
-    savedDriveHandle = handle;
-    if (db) db.transaction('assets', 'readwrite').objectStore('assets').put({ id: 'drive_handle', handle });
+    const picked = await window.showDirectoryPicker({ mode: 'readwrite' });
+    const osHandle = await ensureOSStructure(picked);
+    driveRootHandle = osHandle;
+    savedDriveHandle = osHandle;
+    ffVirtualFiles = null;
+    if (db) db.transaction('assets', 'readwrite').objectStore('assets').put({ id: 'drive_handle', handle: osHandle });
     updateDriveBadge();
+    syncStateToDrive();
     if (typeof refreshDriveExplorer === 'function') refreshDriveExplorer();
     return true;
   } catch (err) { return false; }
+}
+
+function handleFirefoxDirMount(files) {
+  if (!files || !files.length) return;
+  ffVirtualFiles = {};
+  Array.from(files).forEach(f => {
+    let rel = f.webkitRelativePath || f.name;
+    const parts = rel.split('/');
+    if (parts.length > 1) parts.shift();
+    if (parts[0] && parts[0].toLowerCase() === 'os') parts.shift();
+    ffVirtualFiles[parts.join('/')] = f;
+  });
+  driveRootHandle = { name: 'OS (Read-Only)', _isFirefoxFallback: true };
+  updateDriveBadge();
+  if (typeof refreshDriveExplorer === 'function') refreshDriveExplorer();
 }
 
 async function ensureDriveReady() {
@@ -84,7 +122,7 @@ async function ensureDriveReady() {
     try {
       const perm = await savedDriveHandle.requestPermission({ mode: 'readwrite' });
       if (perm === 'granted') {
-        driveRootHandle = savedDriveHandle;
+        driveRootHandle = await ensureOSStructure(savedDriveHandle);
         updateDriveBadge();
         return true;
       }
@@ -102,12 +140,12 @@ async function checkSavedDriveHandle() {
     try {
       const perm = await rec.handle.queryPermission({ mode: 'readwrite' });
       if (perm === 'granted') {
-        driveRootHandle = rec.handle;
+        driveRootHandle = await ensureOSStructure(rec.handle);
         updateDriveBadge();
       } else {
         const btn = document.getElementById('driveStatusBtn');
         if (btn) {
-          btn.textContent = '💾 Reconnect: ' + rec.handle.name;
+          btn.textContent = '💾 Reconnect OS';
           btn.onclick = async () => {
             if (await ensureDriveReady() && typeof refreshDriveExplorer === 'function') refreshDriveExplorer();
           };
@@ -120,14 +158,19 @@ async function checkSavedDriveHandle() {
 function updateDriveBadge() {
   const btn = document.getElementById('driveStatusBtn');
   if (!btn || !driveRootHandle) return;
-  btn.textContent = '💾 Drive:\\ (' + driveRootHandle.name + ')';
+  btn.textContent = '💾 OS:\\ Mounted';
   btn.classList.add('mounted');
   btn.onclick = () => openDriveExplorer();
 }
 
 async function resolveDriveFile(relPath) {
-  if (!driveRootHandle) throw new Error('Drive not mounted');
-  const parts = relPath.split('/').filter(Boolean);
+  if (!driveRootHandle) throw new Error('OS Drive not mounted');
+  const clean = relPath.split('/').filter(Boolean).join('/');
+  if (driveRootHandle._isFirefoxFallback && ffVirtualFiles) {
+    if (ffVirtualFiles[clean]) return ffVirtualFiles[clean];
+    throw new Error('File not found in Firefox mount: ' + clean);
+  }
+  const parts = clean.split('/');
   let dir = driveRootHandle;
   for (let i = 0; i < parts.length - 1; i++) dir = await dir.getDirectoryHandle(parts[i]);
   const fh = await dir.getFileHandle(parts[parts.length - 1]);
@@ -135,7 +178,7 @@ async function resolveDriveFile(relPath) {
 }
 
 async function writeDriveFile(subFolder, fileName, data) {
-  if (!driveRootHandle) return false;
+  if (!driveRootHandle || driveRootHandle._isFirefoxFallback) return false;
   try {
     let dir = driveRootHandle;
     if (subFolder) {
@@ -149,19 +192,173 @@ async function writeDriveFile(subFolder, fileName, data) {
   } catch (err) { return false; }
 }
 
+// Auto-Sync OS Settings, Shortcuts & Notes to OS/saves/state.json
+const syncStateToDrive = debounce(async () => {
+  if (!driveRootHandle || driveRootHandle._isFirefoxFallback) return;
+  const dump = {};
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k.startsWith('pocket_')) dump[k] = localStorage.getItem(k);
+  }
+  await writeDriveFile('saves', 'os_state.json', JSON.stringify(dump));
+}, 1500);
+
+const _origSetItem = localStorage.setItem.bind(localStorage);
+localStorage.setItem = function(k, v) {
+  _origSetItem(k, v);
+  if (k && k.startsWith('pocket_')) syncStateToDrive();
+};
+
+// Eaglercraft / WASM / HTML Game IndexedDB + localStorage Save Interceptor
+function buildGameSaveHook(gameKey, savedJsonStr) {
+  const safeKey = JSON.stringify(gameKey);
+  const initialData = savedJsonStr || 'null';
+  const sOpen = '<' + 'script>';
+  const sClose = '</' + 'script>';
+  return sOpen + `(function(){
+    const GAME_KEY = ${safeKey};
+    const SAVED = ${initialData};
+    if (SAVED && SAVED.ls) {
+      try { Object.keys(SAVED.ls).forEach(k => localStorage.setItem(k, SAVED.ls[k])); } catch(e) {}
+    }
+    let syncTimer = null;
+    function scheduleSync() {
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(pushSaveSnapshot, 2500);
+    }
+    async function pushSaveSnapshot() {
+      try {
+        const ls = {};
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          ls[k] = localStorage.getItem(k);
+        }
+        const idbDump = {};
+        if (indexedDB.databases) {
+          const dbs = await indexedDB.databases();
+          for (const info of dbs) {
+            if (!info.name || info.name === 'PocketOS_DB') continue;
+            idbDump[info.name] = await dumpSingleDB(info.name);
+          }
+        }
+        window.parent.postMessage({ type: 'POCKET_GAME_SAVE', gameKey: GAME_KEY, payload: { ls, idb: idbDump } }, '*');
+      } catch(e) {}
+    }
+    function dumpSingleDB(dbName) {
+      return new Promise(res => {
+        const r = indexedDB.open(dbName);
+        r.onsuccess = () => {
+          const d = r.result;
+          const stores = Array.from(d.objectStoreNames);
+          if (!stores.length) { d.close(); res({}); return; }
+          const out = {};
+          const tx = d.transaction(stores, 'readonly');
+          stores.forEach(s => {
+            const st = tx.objectStore(s);
+            out[s] = { keyPath: st.keyPath, autoIncrement: st.autoIncrement, entries: [] };
+            st.openCursor().onsuccess = ce => {
+              const cur = ce.target.result;
+              if (cur) {
+                let val = cur.value;
+                if (val instanceof ArrayBuffer) val = { __ab: Array.from(new Uint8Array(val)) };
+                else if (ArrayBuffer.isView(val)) val = { __u8: Array.from(new Uint8Array(val.buffer)) };
+                out[s].entries.push({ k: cur.key, v: val });
+                cur.continue();
+              }
+            };
+          });
+          tx.oncomplete = () => { d.close(); res(out); };
+          tx.onerror = () => { d.close(); res(out); };
+        };
+        r.onerror = () => res({});
+      });
+    }
+    async function hydrateIDB(idbDump) {
+      if (!idbDump) return;
+      for (const dbName of Object.keys(idbDump)) {
+        const stores = idbDump[dbName];
+        const storeNames = Object.keys(stores);
+        if (!storeNames.length) continue;
+        await new Promise(res => {
+          const r = indexedDB.open(dbName, 1);
+          r.onupgradeneeded = () => {
+            const d = r.result;
+            storeNames.forEach(s => {
+              if (!d.objectStoreNames.contains(s)) {
+                d.createObjectStore(s, { keyPath: stores[s].keyPath || undefined, autoIncrement: !!stores[s].autoIncrement });
+              }
+            });
+          };
+          r.onsuccess = () => {
+            const d = r.result;
+            const valid = storeNames.filter(s => d.objectStoreNames.contains(s));
+            if (!valid.length) { d.close(); res(); return; }
+            const tx = d.transaction(valid, 'readwrite');
+            valid.forEach(s => {
+              const st = tx.objectStore(s);
+              (stores[s].entries || []).forEach(item => {
+                let v = item.v;
+                if (v && v.__ab) v = new Uint8Array(v.__ab).buffer;
+                else if (v && v.__u8) v = new Uint8Array(v.__u8);
+                try { stores[s].keyPath ? st.put(v) : st.put(v, item.k); } catch(e) {}
+              });
+            });
+            tx.oncomplete = () => { d.close(); res(); };
+            tx.onerror = () => { d.close(); res(); };
+          };
+          r.onerror = () => res();
+        });
+      }
+    }
+    if (SAVED && SAVED.idb) hydrateIDB(SAVED.idb);
+    const origSet = localStorage.setItem.bind(localStorage);
+    localStorage.setItem = function(k, v) { origSet(k, v); scheduleSync(); };
+    const origTx = IDBDatabase.prototype.transaction;
+    IDBDatabase.prototype.transaction = function(names, mode) {
+      const tx = origTx.apply(this, arguments);
+      if (mode === 'readwrite') tx.addEventListener('complete', scheduleSync);
+      return tx;
+    };
+    window.addEventListener('message', ev => {
+      if (ev.data && ev.data.type === 'POCKET_FORCE_SAVE') pushSaveSnapshot();
+    });
+  })();` + sClose;
+}
+
+window.addEventListener('message', async e => {
+  if (!e.data || e.data.type !== 'POCKET_GAME_SAVE' || !e.data.gameKey) return;
+  const safeName = e.data.gameKey.replace(/[^a-zA-Z0-9_-]/g, '_') + '.json';
+  await writeDriveFile('saves/game_saves', safeName, JSON.stringify(e.data.payload));
+});
+
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', async e => {
     if (!e.data || e.data.type !== 'VFS_READ' || !e.ports[0]) return;
     try {
       const file = await resolveDriveFile(e.data.path);
       const buffer = await file.arrayBuffer();
-      e.ports[0].postMessage({ buffer, type: file.type }, [buffer]);
+      const ext = e.data.path.split('.').pop().toLowerCase();
+      let hookScript = null;
+      if (ext === 'html' || ext === 'htm') {
+        const parts = e.data.path.split('/').filter(Boolean);
+        const gameKey = (parts[parts.length - 1].toLowerCase() === 'index.html' && parts.length > 1)
+          ? parts[parts.length - 2]
+          : parts[parts.length - 1];
+        let savedJson = null;
+        try {
+          const saveFile = await resolveDriveFile('saves/game_saves/' + gameKey.replace(/[^a-zA-Z0-9_-]/g, '_') + '.json');
+          savedJson = await saveFile.text();
+        } catch (err) {}
+        hookScript = buildGameSaveHook(gameKey, savedJson);
+      }
+      e.ports[0].postMessage({ buffer, type: file.type, hookScript }, [buffer]);
     } catch (err) {
       e.ports[0].postMessage({ error: err.message || 'Not found' });
     }
   });
 }
-
+// === END OS-CORE.JS PART 1 ===
+// === OS-CORE.JS PART 2 ===
 function loadSavedWallpaper() {
   if (!db) return;
   db.transaction('assets').objectStore('assets').get('wallpaper').onsuccess = e => {
@@ -177,6 +374,249 @@ function loadSavedWallpaper() {
   };
 }
 
+// Live 60 FPS GPU Wallpapers (Matrix Rain, 3D Starfield, Synthwave Grid)
+let liveWpAnim = null;
+function setLiveWallpaper(mode) {
+  localStorage.setItem('pocket_live_wp', mode);
+  initLiveWallpaper();
+}
+
+function initLiveWallpaper() {
+  cancelAnimationFrame(liveWpAnim);
+  const can = document.getElementById('liveBgCanvas');
+  if (!can) return;
+  const mode = localStorage.getItem('pocket_live_wp') || 'none';
+  if (mode === 'none') {
+    can.style.display = 'none';
+    return;
+  }
+  can.style.display = 'block';
+  const ctx = can.getContext('2d');
+  const resize = () => { can.width = window.innerWidth; can.height = window.innerHeight; };
+  resize();
+  window.addEventListener('resize', resize);
+
+  if (mode === 'matrix') {
+    const cols = Math.floor(can.width / 16);
+    const drops = Array(cols).fill(1);
+    let last = 0;
+    const draw = ts => {
+      liveWpAnim = requestAnimationFrame(draw);
+      if (document.getElementById('lockScreen')?.classList.contains('active') || document.getElementById('panicScreen')?.classList.contains('active')) return;
+      if (ts - last < 45) return;
+      last = ts;
+      ctx.fillStyle = 'rgba(7, 10, 14, 0.12)';
+      ctx.fillRect(0, 0, can.width, can.height);
+      ctx.fillStyle = getComputedStyle(document.body).getPropertyValue('--accent') || '#10b981';
+      ctx.font = '14px monospace';
+      for (let i = 0; i < drops.length; i++) {
+        const ch = String.fromCharCode(0x30A0 + Math.random() * 96);
+        ctx.fillText(ch, i * 16, drops[i] * 16);
+        if (drops[i] * 16 > can.height && Math.random() > 0.975) drops[i] = 0;
+        drops[i]++;
+      }
+    };
+    draw(0);
+  } else if (mode === 'stars') {
+    const stars = Array.from({ length: 140 }, () => ({
+      x: (Math.random() - 0.5) * can.width,
+      y: (Math.random() - 0.5) * can.height,
+      z: Math.random() * can.width
+    }));
+    const draw = () => {
+      liveWpAnim = requestAnimationFrame(draw);
+      if (document.getElementById('lockScreen')?.classList.contains('active') || document.getElementById('panicScreen')?.classList.contains('active')) return;
+      ctx.fillStyle = 'rgba(7, 9, 13, 0.35)';
+      ctx.fillRect(0, 0, can.width, can.height);
+      const cx = can.width / 2, cy = can.height / 2;
+      ctx.fillStyle = '#e2e8f0';
+      stars.forEach(s => {
+        s.z -= 4;
+        if (s.z <= 1) { s.x = (Math.random() - 0.5) * can.width; s.y = (Math.random() - 0.5) * can.height; s.z = can.width; }
+        const sx = (s.x / s.z) * cx + cx;
+        const sy = (s.y / s.z) * cy + cy;
+        const r = Math.max(0.5, (1 - s.z / can.width) * 2.5);
+        ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2); ctx.fill();
+      });
+    };
+    draw();
+  } else if (mode === 'grid') {
+    let offset = 0;
+    const draw = () => {
+      liveWpAnim = requestAnimationFrame(draw);
+      if (document.getElementById('lockScreen')?.classList.contains('active') || document.getElementById('panicScreen')?.classList.contains('active')) return;
+      ctx.clearRect(0, 0, can.width, can.height);
+      const horizon = can.height * 0.52;
+      const accent = getComputedStyle(document.body).getPropertyValue('--accent') || '#0ea5e9';
+      ctx.strokeStyle = accent;
+      ctx.globalAlpha = 0.25;
+      ctx.lineWidth = 1;
+      for (let x = -can.width; x < can.width * 2; x += 65) {
+        ctx.beginPath(); ctx.moveTo(can.width / 2 + (x - can.width / 2) * 0.15, horizon); ctx.lineTo(x, can.height); ctx.stroke();
+      }
+      offset = (offset + 0.8) % 32;
+      for (let y = horizon; y < can.height; y += 32) {
+        const py = y + offset;
+        ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(can.width, py); ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    };
+    draw();
+  }
+}
+
+// Taskbar Pin/Unpin Customization
+const TASKBAR_ITEMS = [
+  ['tb_spot', '🔍 Spotlight Search'],
+  ['tb_ws', '🖥️ Virtual Workspaces (1/2/3)'],
+  ['driveStatusBtn', '💾 Mount OS Button'],
+  ['tb_drive', '📁 OS Drive Explorer'],
+  ['tb_emu', '🕹️ Retro Emulator'],
+  ['tb_media', '🎬 Pocket Theater'],
+  ['tb_settings', '⚙️ Settings Gear'],
+  ['tb_lock', '🔒 Lock Screen'],
+  ['tb_panic', '🛡️ Panic Cover'],
+  ['tb_min', '🗕 Show Desktop']
+];
+
+function getHiddenTaskbarIds() {
+  return JSON.parse(localStorage.getItem('pocket_tb_hidden') || '[]');
+}
+
+function toggleTaskbarItem(id) {
+  let hidden = getHiddenTaskbarIds();
+  if (hidden.includes(id)) hidden = hidden.filter(x => x !== id);
+  else hidden.push(id);
+  localStorage.setItem('pocket_tb_hidden', JSON.stringify(hidden));
+  applyTaskbarPrefs();
+}
+
+function applyTaskbarPrefs() {
+  const hidden = new Set(getHiddenTaskbarIds());
+  TASKBAR_ITEMS.forEach(([id]) => {
+    const node = document.getElementById(id);
+    if (node) node.classList.toggle('tb-hidden', hidden.has(id));
+  });
+}
+
+// Virtual Workspaces (1, 2, 3)
+function switchWorkspace(ws) {
+  currentWorkspace = ws;
+  [1, 2, 3].forEach(n => {
+    const btn = document.getElementById('wsBtn_' + n);
+    if (btn) btn.classList.toggle('active', n === ws);
+  });
+  Object.keys(windows).forEach(id => {
+    const wEl = document.getElementById('win_' + id);
+    if (wEl) wEl.classList.toggle('ws-hidden', windows[id].ws !== ws);
+  });
+  if (activeWinId && windows[activeWinId]?.ws !== ws) activeWinId = null;
+  updateTaskbar();
+}
+
+// Spotlight Command Launcher (Alt + Space)
+let spotItems = [], spotSelIdx = 0;
+
+function openSpotlight() {
+  closeMenus();
+  const wrap = document.getElementById('spotlightWrap');
+  const inp = document.getElementById('spotInput');
+  wrap.classList.add('open');
+  inp.value = '';
+  spotSelIdx = 0;
+  renderSpotlight();
+  setTimeout(() => inp.focus(), 30);
+}
+
+function closeSpotlight() {
+  document.getElementById('spotlightWrap').classList.remove('open');
+}
+
+function renderSpotlight() {
+  const q = (document.getElementById('spotInput')?.value || '').trim();
+  const low = q.toLowerCase();
+  const box = document.getElementById('spotResults');
+  if (!box) return;
+  spotItems = [];
+
+  if (q && /^[0-9+\-*/().\s^%]+$/.test(q) && /[+\-*/^%]/.test(q)) {
+    try {
+      const val = Function('"use strict";return(' + q.replace(/\^/g, '**') + ')')();
+      if (typeof val === 'number' && !isNaN(val)) {
+        spotItems.push({
+          icon: '🧮', title: '= ' + val, tag: 'Copy Result',
+          fn: () => { navigator.clipboard?.writeText(String(val)); closeSpotlight(); }
+        });
+      }
+    } catch (e) {}
+  }
+
+  BASE_SHORTCUTS.forEach(sc => {
+    if (!low || sc.name.toLowerCase().includes(low)) {
+      spotItems.push({ icon: sc.emoji, title: sc.name, tag: 'App', fn: () => { closeSpotlight(); sc.fn(); } });
+    }
+  });
+
+  getPinnedDriveFiles().forEach(df => {
+    if (!low || df.name.toLowerCase().includes(low) || df.path.toLowerCase().includes(low)) {
+      spotItems.push({
+        icon: df.emoji || '🎮', title: df.name, tag: 'OS:\\ Shortcut',
+        fn: () => { closeSpotlight(); if (typeof launchDrivePath === 'function') launchDrivePath(df.path); }
+      });
+    }
+  });
+
+  const bms = JSON.parse(localStorage.getItem('pocket_bookmarks') || '[]');
+  bms.forEach(bm => {
+    if (low && (bm.title.toLowerCase().includes(low) || bm.url.toLowerCase().includes(low))) {
+      spotItems.push({
+        icon: '🔖', title: bm.title, tag: 'Bookmark',
+        fn: () => { closeSpotlight(); window.open(bm.url, '_blank', 'noopener'); }
+      });
+    }
+  });
+
+  const finalize = () => {
+    box.innerHTML = '';
+    if (spotSelIdx >= spotItems.length) spotSelIdx = 0;
+    spotItems.slice(0, 14).forEach((item, idx) => {
+      const row = el('div', {
+        className: 'spot-row' + (idx === spotSelIdx ? ' sel' : ''),
+        onclick: item.fn
+      }, [
+        el('span', { style: 'font-size:16px;' }, item.icon),
+        el('span', { style: 'font-weight:600;' }, item.title),
+        el('span', { className: 'spot-tag' }, item.tag)
+      ]);
+      box.appendChild(row);
+    });
+  };
+
+  if (db && low.length > 0) {
+    db.transaction('apps_meta').objectStore('apps_meta').getAll().onsuccess = e => {
+      e.target.result.forEach(app => {
+        if (app.name.toLowerCase().includes(low)) {
+          spotItems.push({
+            icon: app.emoji || '🎮', title: app.name, tag: 'Hub Game',
+            fn: () => { closeSpotlight(); launchAppWin(app); }
+          });
+        }
+      });
+      finalize();
+    };
+  } else {
+    finalize();
+  }
+}
+
+function handleSpotlightKey(e) {
+  if (e.key === 'Escape') { closeSpotlight(); return; }
+  if (e.key === 'ArrowDown') { e.preventDefault(); spotSelIdx = (spotSelIdx + 1) % Math.max(1, Math.min(14, spotItems.length)); renderSpotlight(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); spotSelIdx = (spotSelIdx - 1 + Math.min(14, spotItems.length)) % Math.max(1, Math.min(14, spotItems.length)); renderSpotlight(); }
+  else if (e.key === 'Enter' && spotItems[spotSelIdx]) { e.preventDefault(); spotItems[spotSelIdx].fn(); }
+}
+
+// Profile & Lock Screen
 function loadProfile() {
   const name = localStorage.getItem('pocket_user_name') || 'User';
   const avatar = localStorage.getItem('pocket_user_avatar') || '🧑‍💻';
@@ -193,6 +633,7 @@ function loadProfile() {
 
 function lockOS() {
   closeMenus();
+  closeSpotlight();
   loadProfile();
   document.querySelectorAll('video, audio').forEach(m => m.pause());
   document.getElementById('lockScreen').classList.add('active');
@@ -223,28 +664,39 @@ setInterval(() => {
   }
 }, 5000);
 
+// Custom SVG Vector Icons + Desktop Grid
+const SVG_ICONS = {
+  drive: '<svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+  hub: '<svg viewBox="0 0 24 24"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/></svg>',
+  emu: '<svg viewBox="0 0 24 24"><rect x="2" y="6" width="20" height="12" rx="4"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/></svg>',
+  media: '<svg viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="m10 8 5 3-5 3V8zM8 21h8M12 17v4"/></svg>',
+  code: '<svg viewBox="0 0 24 24"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>',
+  notes: '<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>',
+  paint: '<svg viewBox="0 0 24 24"><path d="M18.37 2.63 14 7l-1.59-1.59a2 2 0 0 0-2.82 0L8 7l9 9 1.59-1.59a2 2 0 0 0 0-2.82L17 10l4.37-4.37a2.12 2.12 0 1 0-3-3Z"/><path d="M9 8c-2 3-4 3.5-7 4l8 10c2-1 6-5 6-7"/></svg>',
+  bm: '<svg viewBox="0 0 24 24"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/></svg>',
+  clip: '<svg viewBox="0 0 24 24"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>',
+  calc: '<svg viewBox="0 0 24 24"><rect x="4" y="2" width="16" height="20" rx="2"/><line x1="8" y1="6" x2="16" y2="6"/><line x1="8" y1="11" x2="8" y2="11"/><line x1="12" y1="11" x2="12" y2="11"/><line x1="16" y1="11" x2="16" y2="11"/><line x1="8" y1="16" x2="8" y2="16"/><line x1="12" y1="16" x2="16" y2="16"/></svg>',
+  monitor: '<svg viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>',
+  settings: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>'
+};
+
 const BASE_SHORTCUTS = [
-  { id: 'drive', name: 'Drive Explorer', emoji: '💾', bg: 'linear-gradient(135deg, #10b981, #047857)', fn: () => openDriveExplorer() },
-  { id: 'hub', name: 'App & Game Hub', emoji: '🚀', bg: 'linear-gradient(135deg, #0ea5e9, #2563eb)', fn: () => openLauncher() },
-  { id: 'emu', name: 'Retro Emulator', emoji: '🕹️', bg: 'linear-gradient(135deg, #8b5cf6, #5b21b6)', fn: () => openEmulator() },
-  { id: 'media', name: 'Pocket Theater', emoji: '🎬', bg: 'linear-gradient(135deg, #f43f5e, #be123c)', fn: () => openMedia() },
-  { id: 'code', name: 'Code & MD IDE', emoji: '⚡', bg: 'linear-gradient(135deg, #06b6d4, #0284c7)', fn: () => openSandbox() },
-  { id: 'notes', name: 'Notepad', emoji: '📝', bg: 'linear-gradient(135deg, #f59e0b, #d97706)', fn: () => openNotes() },
-  { id: 'paint', name: 'Paint Studio', emoji: '🎨', bg: 'linear-gradient(135deg, #ec4899, #9333ea)', fn: () => openPaint() },
-  { id: 'bm', name: 'Bookmarks', emoji: '🔖', bg: 'linear-gradient(135deg, #6366f1, #4338ca)', fn: () => openBookmarks() },
-  { id: 'clip', name: 'Clipboard Vault', emoji: '📋', bg: 'linear-gradient(135deg, #14b8a6, #0d9488)', fn: () => openClipVault() },
-  { id: 'calc', name: 'Calculator', emoji: '🧮', bg: 'linear-gradient(135deg, #22c55e, #15803d)', fn: () => openCalc() },
-  { id: 'monitor', name: 'Task Manager', emoji: '📊', bg: 'linear-gradient(135deg, #3b82f6, #1d4ed8)', fn: () => openMonitor() },
-  { id: 'settings', name: 'Settings', emoji: '⚙️', bg: 'linear-gradient(135deg, #64748b, #334155)', fn: () => openSettings() }
+  { id: 'drive', name: 'OS Drive', emoji: '💾', svg: SVG_ICONS.drive, bg: 'linear-gradient(135deg, #10b981, #047857)', fn: () => openDriveExplorer() },
+  { id: 'hub', name: 'App Hub', emoji: '🚀', svg: SVG_ICONS.hub, bg: 'linear-gradient(135deg, #0ea5e9, #2563eb)', fn: () => openLauncher() },
+  { id: 'emu', name: 'Emulator', emoji: '🕹️', svg: SVG_ICONS.emu, bg: 'linear-gradient(135deg, #8b5cf6, #5b21b6)', fn: () => openEmulator() },
+  { id: 'media', name: 'Theater', emoji: '🎬', svg: SVG_ICONS.media, bg: 'linear-gradient(135deg, #f43f5e, #be123c)', fn: () => openMedia() },
+  { id: 'code', name: 'Code IDE', emoji: '⚡', svg: SVG_ICONS.code, bg: 'linear-gradient(135deg, #06b6d4, #0284c7)', fn: () => openSandbox() },
+  { id: 'notes', name: 'Notepad', emoji: '📝', svg: SVG_ICONS.notes, bg: 'linear-gradient(135deg, #f59e0b, #d97706)', fn: () => openNotes() },
+  { id: 'paint', name: 'Paint', emoji: '🎨', svg: SVG_ICONS.paint, bg: 'linear-gradient(135deg, #ec4899, #9333ea)', fn: () => openPaint() },
+  { id: 'bm', name: 'Bookmarks', emoji: '🔖', svg: SVG_ICONS.bm, bg: 'linear-gradient(135deg, #6366f1, #4338ca)', fn: () => openBookmarks() },
+  { id: 'clip', name: 'Clipboard', emoji: '📋', svg: SVG_ICONS.clip, bg: 'linear-gradient(135deg, #14b8a6, #0d9488)', fn: () => openClipVault() },
+  { id: 'calc', name: 'Calculator', emoji: '🧮', svg: SVG_ICONS.calc, bg: 'linear-gradient(135deg, #22c55e, #15803d)', fn: () => openCalc() },
+  { id: 'monitor', name: 'Tasks', emoji: '📊', svg: SVG_ICONS.monitor, bg: 'linear-gradient(135deg, #3b82f6, #1d4ed8)', fn: () => openMonitor() },
+  { id: 'settings', name: 'Settings', emoji: '⚙️', svg: SVG_ICONS.settings, bg: 'linear-gradient(135deg, #64748b, #334155)', fn: () => openSettings() }
 ];
 
-function getPinnedIds() {
-  return JSON.parse(localStorage.getItem('pocket_pinned_apps') || '[]');
-}
-
-function getPinnedDriveFiles() {
-  return JSON.parse(localStorage.getItem('pocket_pinned_drive') || '[]');
-}
+function getPinnedIds() { return JSON.parse(localStorage.getItem('pocket_pinned_apps') || '[]'); }
+function getPinnedDriveFiles() { return JSON.parse(localStorage.getItem('pocket_pinned_drive') || '[]'); }
 
 function togglePinApp(e, appId) {
   e.stopPropagation();
@@ -268,13 +720,14 @@ function renderDesktopIcons() {
       const col = Math.floor(idx / 6);
       const row = idx % 6;
       const pos = savedPos[sc.id] || { x: GRID_PAD + col * CELL_W, y: GRID_PAD + row * CELL_H };
+      const box = el('div', { className: 'icon-box', style: 'background:' + sc.bg });
+      if (sc.svg) box.innerHTML = sc.svg;
+      else box.textContent = sc.emoji;
+
       const iconEl = el('div', {
         className: 'icon',
         style: 'left:' + pos.x + 'px; top:' + pos.y + 'px;'
-      }, [
-        el('div', { className: 'icon-box', style: 'background:' + sc.bg }, sc.emoji),
-        el('span', null, sc.name)
-      ]);
+      }, [box, el('span', null, sc.name)]);
 
       let startX = 0, startY = 0, origX = 0, origY = 0, moved = false;
       iconEl.onmousedown = e => {
@@ -287,18 +740,14 @@ function renderDesktopIcons() {
         const onMove = ev => {
           const dx = ev.clientX - startX, dy = ev.clientY - startY;
           if (Math.abs(dx) > 4 || Math.abs(dy) > 4) {
-            moved = true;
-            iconEl.classList.add('dragging');
-            ghost.style.display = 'block';
+            moved = true; iconEl.classList.add('dragging'); ghost.style.display = 'block';
           }
           if (moved) {
             const rawX = Math.max(0, Math.min(desk.clientWidth - 82, origX + dx));
             const rawY = Math.max(0, Math.min(desk.clientHeight - 86, origY + dy));
-            iconEl.style.left = rawX + 'px';
-            iconEl.style.top = rawY + 'px';
+            iconEl.style.left = rawX + 'px'; iconEl.style.top = rawY + 'px';
             const snapped = snapToGrid(rawX, rawY, desk.clientWidth, desk.clientHeight);
-            ghost.style.left = snapped.x + 'px';
-            ghost.style.top = snapped.y + 'px';
+            ghost.style.left = snapped.x + 'px'; ghost.style.top = snapped.y + 'px';
           }
         };
 
@@ -309,14 +758,11 @@ function renderDesktopIcons() {
           ghost.style.display = 'none';
           if (moved) {
             const snapped = snapToGrid(iconEl.offsetLeft, iconEl.offsetTop, desk.clientWidth, desk.clientHeight);
-            iconEl.style.left = snapped.x + 'px';
-            iconEl.style.top = snapped.y + 'px';
+            iconEl.style.left = snapped.x + 'px'; iconEl.style.top = snapped.y + 'px';
             const allPos = JSON.parse(localStorage.getItem('pocket_icon_pos') || '{}');
             allPos[sc.id] = snapped;
             localStorage.setItem('pocket_icon_pos', JSON.stringify(allPos));
-          } else {
-            sc.fn();
-          }
+          } else sc.fn();
         };
         window.addEventListener('mousemove', onMove);
         window.addEventListener('mouseup', onUp);
@@ -327,9 +773,7 @@ function renderDesktopIcons() {
   };
 
   const driveShortcuts = getPinnedDriveFiles().map(df => ({
-    id: 'drv_' + df.path,
-    name: df.name,
-    emoji: df.emoji || '🎮',
+    id: 'drv_' + df.path, name: df.name, emoji: df.emoji || '🎮',
     bg: 'linear-gradient(135deg, #f97316, #c2410c)',
     fn: () => { if (typeof launchDrivePath === 'function') launchDrivePath(df.path); }
   }));
@@ -340,17 +784,13 @@ function renderDesktopIcons() {
       const metaMap = {};
       e.target.result.forEach(a => metaMap[a.id] = a);
       const pinnedShortcuts = pinnedIds.filter(id => metaMap[id]).map(id => ({
-        id: 'pin_' + id,
-        name: metaMap[id].name,
-        emoji: metaMap[id].emoji || '🎮',
+        id: 'pin_' + id, name: metaMap[id].name, emoji: metaMap[id].emoji || '🎮',
         bg: metaMap[id].bg || 'linear-gradient(135deg, #14b8a6, #0f766e)',
         fn: () => launchAppWin(metaMap[id])
       }));
       drawList([...BASE_SHORTCUTS, ...pinnedShortcuts, ...driveShortcuts]);
     };
-  } else {
-    drawList([...BASE_SHORTCUTS, ...driveShortcuts]);
-  }
+  } else drawList([...BASE_SHORTCUTS, ...driveShortcuts]);
 }
 
 function resetIconPositions() {
@@ -385,7 +825,7 @@ function togglePanic() {
   const p = document.getElementById('panicScreen');
   const active = p.classList.toggle('active');
   const fakeTab = localStorage.getItem('pocket_panic_tab') || 'Unit 4 Notes - Google Docs';
-  document.title = active ? fakeTab : 'Pocket OS v8.1';
+  document.title = active ? fakeTab : 'Pocket OS Beta v0.1.0';
   if (active) {
     minimizeAll();
     document.querySelectorAll('video, audio').forEach(m => m.pause());
@@ -396,6 +836,16 @@ function togglePanic() {
 
 let lastEscTime = 0;
 window.addEventListener('keydown', e => {
+  if (e.altKey && e.code === 'Space') {
+    e.preventDefault();
+    const wrap = document.getElementById('spotlightWrap');
+    wrap.classList.contains('open') ? closeSpotlight() : openSpotlight();
+    return;
+  }
+  if (e.altKey && e.code === 'Digit1') { e.preventDefault(); switchWorkspace(1); return; }
+  if (e.altKey && e.code === 'Digit2') { e.preventDefault(); switchWorkspace(2); return; }
+  if (e.altKey && e.code === 'Digit3') { e.preventDefault(); switchWorkspace(3); return; }
+
   const pMode = localStorage.getItem('pocket_panic_key') || 'Backquote';
   if (pMode === 'Backquote' && e.code === 'Backquote') { e.preventDefault(); togglePanic(); return; }
   if (pMode === 'AltP' && e.altKey && e.code === 'KeyP') { e.preventDefault(); togglePanic(); return; }
@@ -437,12 +887,12 @@ function toggleStart(e) {
   document.getElementById('startMenu').classList.toggle('open');
 }
 function openCtx(e) {
-  if (e.target.id !== 'desktop') return;
+  if (e.target.id !== 'desktop' && e.target.id !== 'liveBgCanvas') return;
   e.preventDefault();
   document.getElementById('startMenu').classList.remove('open');
   const m = document.getElementById('ctxMenu');
   m.style.display = 'flex';
-  m.style.left = Math.min(window.innerWidth - 225, e.clientX) + 'px';
+  m.style.left = Math.min(window.innerWidth - 235, e.clientX) + 'px';
   m.style.top = Math.min(window.innerHeight - 330, e.clientY) + 'px';
 }
 function closeMenus() {
@@ -452,6 +902,7 @@ function closeMenus() {
 
 function createWindow(id, title, w, h, bodyNode, isIframe, onClose) {
   if (windows[id]) {
+    switchWorkspace(windows[id].ws);
     const existing = document.getElementById('win_' + id);
     existing.classList.remove('min');
     focusWin(id);
@@ -467,6 +918,15 @@ function createWindow(id, title, w, h, bodyNode, isIframe, onClose) {
 
   const tChildren = [el('b', null, title)];
   if (isIframe) {
+    tChildren.push(el('button', {
+      className: 'btn-dark',
+      style: 'padding:2px 8px; font-size:11px;',
+      title: 'Force Save Game World/Data to OS/saves/game_saves/',
+      onclick: () => {
+        const f = document.querySelector('#win_' + id + ' iframe');
+        if (f && f.contentWindow) f.contentWindow.postMessage({ type: 'POCKET_FORCE_SAVE' }, '*');
+      }
+    }, '💾 Save'));
     tChildren.push(el('button', {
       className: 'btn-sm',
       style: 'padding:2px 8px; font-size:11px;',
@@ -491,7 +951,7 @@ function createWindow(id, title, w, h, bodyNode, isIframe, onClose) {
   win.onmousedown = () => focusWin(id);
   document.getElementById('desktop').appendChild(win);
 
-  windows[id] = { title, onClose };
+  windows[id] = { title, onClose, ws: currentWorkspace };
   updateTaskbar();
   focusWin(id);
 }
@@ -510,7 +970,7 @@ function minWin(id) {
   }
 }
 function maxWin(id) { document.getElementById('win_' + id).classList.toggle('max'); }
-function minimizeAll() { Object.keys(windows).forEach(id => minWin(id)); }
+function minimizeAll() { Object.keys(windows).forEach(id => { if (windows[id].ws === currentWorkspace) minWin(id); }); }
 function closeWin(id) {
   if (windows[id] && windows[id].onClose) windows[id].onClose();
   const wEl = document.getElementById('win_' + id);
@@ -527,7 +987,7 @@ function fullFrame(id) {
 function updateTaskbar() {
   const list = document.getElementById('taskList');
   list.innerHTML = '';
-  Object.keys(windows).forEach(id => {
+  Object.keys(windows).filter(id => windows[id].ws === currentWorkspace).forEach(id => {
     const tab = el('div', {
       className: 'task-tab' + (activeWinId === id ? ' active' : ''),
       onclick: () => {
@@ -559,29 +1019,24 @@ window.addEventListener('mousemove', e => {
   wEl.style.top = Math.max(0, e.clientY - offY) + 'px';
 
   if (e.clientX <= 14) {
-    snapSide = 'left';
-    wGhost.style.display = 'block';
-    wGhost.style.left = '6px';
+    snapSide = 'left'; wGhost.style.display = 'block'; wGhost.style.left = '6px';
     wGhost.style.width = (desk.clientWidth / 2 - 9) + 'px';
   } else if (e.clientX >= desk.clientWidth - 14) {
-    snapSide = 'right';
-    wGhost.style.display = 'block';
-    wGhost.style.left = (desk.clientWidth / 2 + 3) + 'px';
+    snapSide = 'right'; wGhost.style.display = 'block'; wGhost.style.left = (desk.clientWidth / 2 + 3) + 'px';
     wGhost.style.width = (desk.clientWidth / 2 - 9) + 'px';
   } else {
-    snapSide = null;
-    wGhost.style.display = 'none';
+    snapSide = null; wGhost.style.display = 'none';
   }
 });
 window.addEventListener('mouseup', () => {
   if (dragId && snapSide) {
     const wEl = document.getElementById('win_' + dragId);
     const desk = document.getElementById('desktop');
-    wEl.style.top = '0px';
-    wEl.style.height = desk.clientHeight + 'px';
+    wEl.style.top = '0px'; wEl.style.height = desk.clientHeight + 'px';
     wEl.style.width = Math.floor(desk.clientWidth / 2) + 'px';
     wEl.style.left = snapSide === 'left' ? '0px' : Math.floor(desk.clientWidth / 2) + 'px';
   }
   document.getElementById('winSnapGhost').style.display = 'none';
   dragId = null; snapSide = null;
 });
+// === END OS-CORE.JS PART 2 ===
