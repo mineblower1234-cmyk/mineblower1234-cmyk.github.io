@@ -1,27 +1,42 @@
-// === APPS-PRO.JS PART A ===
+// === APPS-PRO.JS PART 1 ===
 let drivePathStack = [];
 
 function openDriveExplorer() {
   const pathBar = el('div', { id: 'drivePathBar', className: 'toolbar-row', style: 'background:#13151a;' });
-  const leftTree = el('div', { id: 'driveSidebar', style: 'width:170px; background:#15171c; border-right:1px solid #2d3139; padding:8px; display:flex; flex-direction:column; gap:6px; font-size:12px;' }, [
-    el('button', { className: 'btn-sm', onclick: mountLocalDrive }, '📂 Mount / Change Folder'),
+  const quickFolders = [
+    ['saves', '💾 saves'],
+    ['websm', '⚡ websm'],
+    ['roms', '🕹️ roms'],
+    ['html games', '🎮 html games']
+  ].map(([folder, label]) => el('button', {
+    className: 'btn-dark',
+    style: 'text-align:left; padding:6px 8px;',
+    onclick: () => { drivePathStack = [folder]; refreshDriveExplorer(); }
+  }, label));
+
+  const leftTree = el('div', { id: 'driveSidebar', style: 'width:175px; background:#15171c; border-right:1px solid #2d3139; padding:8px; display:flex; flex-direction:column; gap:5px; font-size:12px;' }, [
+    el('button', { className: 'btn-sm', onclick: mountLocalDrive }, '📂 Mount / Change OS'),
     el('button', { className: 'btn-dark', onclick: createDriveFolder }, '+ New Folder'),
     el('div', { style: 'height:1px; background:#2d3139; margin:4px 0;' }),
-    el('div', { style: 'color:#94a3b8; font-size:11px; line-height:1.45;' }, 'Click 📌 next to any WASM game (index.html), ROM, video, or doc to create a custom Desktop Shortcut!')
+    el('b', { style: 'font-size:11px; color:#94a3b8; padding-left:2px;' }, 'QUICK JUMP (OS:\\)'),
+    ...quickFolders,
+    el('div', { style: 'height:1px; background:#2d3139; margin:4px 0;' }),
+    el('div', { style: 'color:#94a3b8; font-size:10.5px; line-height:1.4;' }, 'Click 📌 next to any game or file to create a Desktop Shortcut. HTML & WASM games auto-save to OS:\\saves\\game_saves\\!')
   ]);
   const filePane = el('div', { id: 'driveFilePane', style: 'flex:1; overflow-y:auto; background:#111318;' });
-  createWindow('drive', 'Drive Explorer (Drive:\\)', 700, 430, [pathBar, el('div', { style: 'flex:1; display:flex; overflow:hidden;' }, [leftTree, filePane])]);
+  createWindow('drive', 'OS Drive Explorer (OS:\\)', 720, 440, [pathBar, el('div', { style: 'flex:1; display:flex; overflow:hidden;' }, [leftTree, filePane])]);
   refreshDriveExplorer();
 }
 
 async function getCurrentDriveDir() {
   let dir = driveRootHandle;
-  for (const name of drivePathStack) dir = await dir.getDirectoryHandle(name);
+  for (const name of drivePathStack) dir = await dir.getDirectoryHandle(name, { create: true });
   return dir;
 }
 
 async function createDriveFolder() {
-  if (!driveRootHandle) return alert('Mount a drive folder first.');
+  if (!driveRootHandle) return alert('Mount your OS folder first.');
+  if (driveRootHandle._isFirefoxFallback) return alert('Firefox fallback mount is read-only.');
   const name = prompt('New folder name:');
   if (!name || !name.trim()) return;
   try {
@@ -40,7 +55,7 @@ function togglePinDriveFile(e, relPath, defaultName, defaultEmoji) {
   } else {
     const label = prompt('Desktop shortcut name:', defaultName);
     if (label === null) return;
-    const icon = prompt('Shortcut emoji icon (e.g. 🌳, 🕹️, 🎮, 🎬, 📄):', defaultEmoji);
+    const icon = prompt('Shortcut emoji icon (e.g. ⛏️, 🌳, 🕹️, 🎮, 🎬):', defaultEmoji);
     list.push({
       path: relPath,
       name: label.trim() || defaultName,
@@ -58,7 +73,7 @@ async function refreshDriveExplorer() {
   if (!bar || !pane) return;
 
   bar.innerHTML = '';
-  bar.appendChild(el('button', { className: 'btn-dark', style: 'padding:3px 8px;', onclick: () => { drivePathStack = []; refreshDriveExplorer(); } }, '💾 Drive:\\'));
+  bar.appendChild(el('button', { className: 'btn-dark', style: 'padding:3px 8px;', onclick: () => { drivePathStack = []; refreshDriveExplorer(); } }, '💾 OS:\\'));
   drivePathStack.forEach((seg, idx) => {
     bar.appendChild(el('span', { style: 'color:#64748b;' }, '/'));
     bar.appendChild(el('button', { className: 'btn-dark', style: 'padding:3px 8px;', onclick: () => { drivePathStack = drivePathStack.slice(0, idx + 1); refreshDriveExplorer(); } }, seg));
@@ -67,16 +82,34 @@ async function refreshDriveExplorer() {
   pane.innerHTML = '';
   if (!driveRootHandle) {
     pane.appendChild(el('div', { style: 'padding:30px; text-align:center; color:#94a3b8; font-size:13px;' }, [
-      el('p', null, 'No folder mounted yet.'),
-      el('button', { className: 'btn-sm', onclick: mountLocalDrive }, '📂 Select PocketOS_Drive Folder')
+      el('p', null, 'Select your OS folder (or any folder to auto-create OS\\saves, websm, roms, and html games).'),
+      el('button', { className: 'btn-sm', onclick: mountLocalDrive }, '📂 Mount OS Folder')
     ]));
     return;
   }
 
   try {
-    const dir = await getCurrentDriveDir();
     const entries = [];
-    for await (const [name, handle] of dir.entries()) entries.push({ name, handle, kind: handle.kind });
+    if (driveRootHandle._isFirefoxFallback && ffVirtualFiles) {
+      const prefix = drivePathStack.length ? drivePathStack.join('/') + '/' : '';
+      const seenDirs = new Set();
+      Object.keys(ffVirtualFiles).forEach(fullPath => {
+        if (!fullPath.startsWith(prefix)) return;
+        const rest = fullPath.slice(prefix.length);
+        if (!rest) return;
+        const slash = rest.indexOf('/');
+        if (slash === -1) {
+          entries.push({ name: rest, kind: 'file', ffFile: ffVirtualFiles[fullPath] });
+        } else {
+          const dName = rest.slice(0, slash);
+          if (!seenDirs.has(dName)) { seenDirs.add(dName); entries.push({ name: dName, kind: 'directory' }); }
+        }
+      });
+    } else {
+      const dir = await getCurrentDriveDir();
+      for await (const [name, handle] of dir.entries()) entries.push({ name, handle, kind: handle.kind });
+    }
+
     entries.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : (a.kind === 'directory' ? -1 : 1)));
 
     if (drivePathStack.length > 0) {
@@ -108,16 +141,19 @@ async function refreshDriveExplorer() {
           onclick: ev => togglePinDriveFile(ev, relPath, suggestedName, icon)
         }, '📌'));
       }
-      rowBtns.push(el('button', {
-        className: 'btn-dark',
-        style: 'padding:2px 7px; font-size:11px;' + (item.kind === 'directory' ? 'margin-left:auto;' : ''),
-        onclick: async ev => {
-          ev.stopPropagation();
-          if (!confirm('Delete "' + item.name + '"?')) return;
-          await dir.removeEntry(item.name, { recursive: true });
-          refreshDriveExplorer();
-        }
-      }, '✕'));
+      if (!driveRootHandle._isFirefoxFallback) {
+        rowBtns.push(el('button', {
+          className: 'btn-dark',
+          style: 'padding:2px 7px; font-size:11px;' + (item.kind === 'directory' ? 'margin-left:auto;' : ''),
+          onclick: async ev => {
+            ev.stopPropagation();
+            if (!confirm('Delete "' + item.name + '"?')) return;
+            const dir = await getCurrentDriveDir();
+            await dir.removeEntry(item.name, { recursive: true });
+            refreshDriveExplorer();
+          }
+        }, '✕'));
+      }
 
       pane.appendChild(el('div', { className: 'drive-row', onclick: () => openDriveEntry(item) }, [
         el('span', { style: 'font-size:16px;' }, icon),
@@ -160,7 +196,7 @@ async function launchDrivePath(relPath) {
       const baseDir = slashIdx > 0 ? location.pathname.slice(0, slashIdx) : '';
       const vfsUrl = location.origin + baseDir + '/vfs/' + relPath.split('/').map(encodeURIComponent).join('/');
       const frame = el('iframe', { src: vfsUrl, style: 'width:100%; height:100%; border:none; background:#000;', allow: 'fullscreen; pointer-lock; gamepad; cross-origin-isolated' });
-      createWindow('vfs_' + btoa(encodeURIComponent(relPath)).slice(0, 12), winTitle, 720, 460, frame, true, () => { frame.src = 'about:blank'; });
+      createWindow('vfs_' + btoa(encodeURIComponent(relPath)).slice(0, 12), winTitle, 740, 470, frame, true, () => { frame.src = 'about:blank'; });
       setTimeout(() => frame.focus(), 120);
       return;
     }
@@ -169,9 +205,15 @@ async function launchDrivePath(relPath) {
     if (ext === 'txt') {
       const txt = await file.text();
       if (txt.trim().startsWith('<')) {
+        const gameKey = fileName.replace(/\.txt$/i, '');
+        let savedJson = null;
+        try {
+          const sf = await resolveDriveFile('saves/game_saves/' + gameKey.replace(/[^a-zA-Z0-9_-]/g, '_') + '.json');
+          savedJson = await sf.text();
+        } catch (e) {}
         const frame = el('iframe', { style: 'width:100%; height:100%; border:none; background:#000;', allow: 'fullscreen; pointer-lock; gamepad' });
-        createWindow('txtgame_' + Date.now(), winTitle, 680, 440, frame, true, () => { frame.srcdoc = ''; });
-        frame.srcdoc = txt;
+        createWindow('txtgame_' + Date.now(), winTitle, 700, 450, frame, true, () => { frame.srcdoc = ''; });
+        frame.srcdoc = buildGameSaveHook(gameKey, savedJson) + txt;
       } else {
         openFileViewer(); loadViewerFile(file);
       }
@@ -186,9 +228,9 @@ async function launchDrivePath(relPath) {
     alert('Could not open "' + relPath + '": ' + err.message);
   }
 }
-// === END APPS-PRO.JS PART A ===
-// === APPS-PRO.JS PART B ===
-// 2. RETRO CONSOLE EMULATOR CORE
+// === END APPS-PRO.JS PART 1 ===
+// === APPS-PRO.JS PART 2 ===
+// 2. RETRO CONSOLE EMULATOR CORE (Checks OS/roms/emulatorjs/ or OS/websm/emulatorjs/)
 let currentRomUrl = null;
 
 function openEmulator() {
@@ -200,7 +242,7 @@ function openEmulator() {
   const bar = el('div', { className: 'toolbar-row' }, [
     el('button', { className: 'btn-sm', onclick: () => document.getElementById('romImport').click() }, '🕹️ Load ROM File'),
     sysSel,
-    el('span', { id: 'emuStatus', style: 'font-size:11.5px; color:#94a3b8; margin-left:auto;' }, 'Uses Drive:\\emulatorjs\\ if present')
+    el('span', { id: 'emuStatus', style: 'font-size:11.5px; color:#94a3b8; margin-left:auto;' }, 'Auto-uses OS:\\roms\\emulatorjs\\ if present')
   ]);
   const stage = el('div', { id: 'emuStage', style: 'flex:1; background:#000; display:flex; align-items:center; justify-content:center; color:#64748b; font-size:13px;' }, 'Select a ROM (.gba, .nes, .snes, .n64, .nds)');
   createWindow('emu', 'Retro Console Emulator', 640, 480, [bar, stage], true, () => {
@@ -223,13 +265,17 @@ async function loadRomFile(file) {
   currentRomUrl = URL.createObjectURL(file);
 
   let dataPath = 'https://emulatorjs.org';
-  if (driveRootHandle) {
-    try {
-      await driveRootHandle.getDirectoryHandle('emulatorjs');
-      const slashIdx = location.pathname.lastIndexOf('/');
-      const baseDir = slashIdx > 0 ? location.pathname.slice(0, slashIdx) : '';
-      dataPath = location.origin + baseDir + '/vfs/emulatorjs/';
-    } catch (e) {}
+  if (driveRootHandle && !driveRootHandle._isFirefoxFallback) {
+    const slashIdx = location.pathname.lastIndexOf('/');
+    const baseDir = slashIdx > 0 ? location.pathname.slice(0, slashIdx) : '';
+    for (const folder of ['roms', 'websm']) {
+      try {
+        const sub = await driveRootHandle.getDirectoryHandle(folder);
+        await sub.getDirectoryHandle('emulatorjs');
+        dataPath = location.origin + baseDir + '/vfs/' + folder + '/emulatorjs/';
+        break;
+      } catch (e) {}
+    }
   }
 
   const sOpen = '<' + 'script>';
@@ -249,7 +295,7 @@ async function loadRomFile(file) {
 
 // 3. SPLIT-SCREEN MULTI-FILE CODE & MARKDOWN IDE
 let ideFiles = [
-  { name: 'index.html', code: '<h1>Hello Pocket OS v8!</h1>\n<button onclick="console.log(\'Clicked!\')">Test Console</button>' },
+  { name: 'index.html', code: '<h1>Hello Pocket OS Beta v0.1.0!</h1>\n<button onclick="console.log(\'Clicked!\')">Test Console</button>' },
   { name: 'style.css', code: 'body { font-family: sans-serif; background: #0f172a; color: #f8fafc; padding: 20px; }\nh1 { color: #38bdf8; }' },
   { name: 'app.js', code: 'console.log("IDE Ready");' },
   { name: 'notes.md', code: '# Markdown Live Preview\n\nWrite **bold**, *italic*, or inline code.' }
@@ -300,7 +346,7 @@ function renderIdeTabs() {
   }, '+'));
 
   bar.appendChild(el('button', { className: 'btn-sm', style: 'margin-left:auto;', onclick: runIdePreview }, '▶ Run'));
-  bar.appendChild(el('button', { className: 'btn-sm', style: 'background:#10b981;', onclick: saveIdeToDrive }, '💾 Save to Drive'));
+  bar.appendChild(el('button', { className: 'btn-sm', style: 'background:#10b981;', onclick: saveIdeToDrive }, '💾 Save to OS:\\saves'));
   ed.value = ideFiles[activeIdeIdx].code;
 }
 
@@ -355,8 +401,8 @@ function renderSimpleMarkdown(md) {
 
 async function saveIdeToDrive() {
   const cur = ideFiles[activeIdeIdx];
-  const saved = await writeDriveFile('PocketOS_IDE', cur.name, cur.code);
-  if (saved) alert('Saved "' + cur.name + '" to Drive:\\PocketOS_IDE\\!');
+  const saved = await writeDriveFile('saves/ide', cur.name, cur.code);
+  if (saved) alert('Saved "' + cur.name + '" to OS:\\saves\\ide\\!');
   else {
     const url = URL.createObjectURL(new Blob([cur.code], { type: 'text/plain' }));
     const a = document.createElement('a'); a.download = cur.name; a.href = url; a.click();
@@ -364,7 +410,62 @@ async function saveIdeToDrive() {
   }
 }
 
-// 4. DRIVE-DIRECT SAVE UPGRADES FOR NOTEPAD, PAINT & FULL BACKUP
+// 4. SETTINGS UPGRADE (LIVE WALLPAPERS + TASKBAR ICON TOGGLES + OS STATE RESTORE)
+const _origOpenSettings = typeof openSettings === 'function' ? openSettings : null;
+if (_origOpenSettings) {
+  openSettings = function() {
+    _origOpenSettings();
+    const winBody = document.querySelector('#win_settings .win-body > div');
+    if (!winBody) return;
+
+    const curLive = localStorage.getItem('pocket_live_wp') || 'none';
+    const liveRow = el('div', { style: 'display:flex; gap:6px; flex-wrap:wrap;' }, [
+      ['none', 'Static BG'],
+      ['matrix', 'Matrix Rain'],
+      ['stars', '3D Starfield'],
+      ['grid', 'Synthwave Grid']
+    ].map(([mode, lbl]) => el('button', {
+      className: 'btn-dark' + (curLive === mode ? ' active-mode' : ''),
+      onclick: ev => {
+        setLiveWallpaper(mode);
+        ev.target.parentElement.querySelectorAll('button').forEach(b => b.classList.remove('active-mode'));
+        ev.target.classList.add('active-mode');
+      }
+    }, lbl)));
+
+    const hiddenSet = new Set(getHiddenTaskbarIds());
+    const tbGrid = el('div', { style: 'display:grid; grid-template-columns:1fr 1fr; gap:5px;' },
+      TASKBAR_ITEMS.map(([id, label]) => {
+        const cb = el('input', { type: 'checkbox', onchange: () => toggleTaskbarItem(id) });
+        cb.checked = !hiddenSet.has(id);
+        return el('label', { style: 'display:flex; align-items:center; gap:6px; background:#1c2028; padding:5px 8px; border-radius:5px; font-size:11.5px; cursor:pointer;' }, [cb, el('span', null, label)]);
+      })
+    );
+
+    const restoreSyncBtn = el('button', {
+      className: 'btn-dark',
+      onclick: async () => {
+        try {
+          const f = await resolveDriveFile('saves/os_state.json');
+          const dump = JSON.parse(await f.text());
+          Object.keys(dump).forEach(k => localStorage.setItem(k, dump[k]));
+          alert('Restored OS state from OS:\\saves\\os_state.json!');
+          loadProfile(); applyTaskbarPrefs(); initLiveWallpaper(); renderDesktopIcons();
+        } catch (err) {
+          alert('No os_state.json found in OS:\\saves\\ yet (mount your OS folder first).');
+        }
+      }
+    }, '🔄 Restore Auto-Synced OS State');
+
+    winBody.appendChild(el('b', null, '6. Live 60 FPS GPU Wallpaper:'));
+    winBody.appendChild(liveRow);
+    winBody.appendChild(el('b', null, '7. Customize Taskbar Buttons (Show / Hide):'));
+    winBody.appendChild(tbGrid);
+    winBody.appendChild(restoreSyncBtn);
+  };
+}
+
+// 5. ROUTE NOTEPAD, PAINT & FULL BACKUPS DIRECTLY INTO OS:\saves\
 const _origRenderNoteTabs = typeof renderNoteTabs === 'function' ? renderNoteTabs : null;
 if (_origRenderNoteTabs) {
   renderNoteTabs = function() {
@@ -376,11 +477,11 @@ if (_origRenderNoteTabs) {
       onclick: async () => {
         const cur = getNotesData()[activeNoteTab];
         const fname = cur.title.replace(/[^a-z0-9_-]/gi, '_') + '.txt';
-        const ok = await writeDriveFile('PocketOS_Notes', fname, cur.body);
-        if (ok) alert('Saved "' + fname + '" to Drive:\\PocketOS_Notes\\!');
-        else alert('Mount your Drive folder first (or use ↓ .TXT).');
+        const ok = await writeDriveFile('saves/notes', fname, cur.body);
+        if (ok) alert('Saved "' + fname + '" to OS:\\saves\\notes\\!');
+        else alert('Mount your OS folder first (or use ↓ .TXT).');
       }
-    }, '💾 Drive'));
+    }, '💾 OS:\\saves'));
   };
 }
 
@@ -389,11 +490,11 @@ if (_origSavePaint) {
   savePaint = function() {
     const c = document.getElementById('pCan');
     if (!c) return;
-    if (driveRootHandle) {
+    if (driveRootHandle && !driveRootHandle._isFirefoxFallback) {
       c.toBlob(async blob => {
         const fname = 'sketch-' + Date.now() + '.png';
-        const ok = await writeDriveFile('PocketOS_Art', fname, blob);
-        if (ok) alert('Saved "' + fname + '" to Drive:\\PocketOS_Art\\!');
+        const ok = await writeDriveFile('saves/art', fname, blob);
+        if (ok) alert('Saved "' + fname + '" to OS:\\saves\\art\\!');
         else _origSavePaint();
       });
     } else _origSavePaint();
@@ -404,15 +505,15 @@ const _origTriggerBlobDownload = typeof triggerBlobDownload === 'function' ? tri
 if (_origTriggerBlobDownload) {
   triggerBlobDownload = async function(parts, btn) {
     const blob = new Blob(parts, { type: 'application/json' });
-    if (driveRootHandle) {
-      const ok = await writeDriveFile('PocketOS_Backups', 'pocket-os-v8.1-backup.json', blob);
+    if (driveRootHandle && !driveRootHandle._isFirefoxFallback) {
+      const ok = await writeDriveFile('saves', 'pocket-os-beta-0.1.0-backup.json', blob);
       if (ok) {
         if (btn) btn.textContent = '↓ Export Full Backup';
-        alert('Full backup saved directly to Drive:\\PocketOS_Backups\\pocket-os-v8.1-backup.json!');
+        alert('Full backup saved directly to OS:\\saves\\pocket-os-beta-0.1.0-backup.json!');
         return;
       }
     }
     _origTriggerBlobDownload(parts, btn);
   };
 }
-// === END APPS-PRO.JS PART B ===
+// === END APPS-PRO.JS PART 2 ===
