@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pocket-os-v8.1';
+const CACHE_NAME = 'pocket-os-beta-0.1.0';
 const ASSETS = ['./', './index.html', './style.css', './os-core.js', './apps.js', './apps-pro.js', './manifest.json'];
 
 const MIME_TYPES = {
@@ -58,6 +58,15 @@ async function serveFromClientVFS(relPath) {
         'Cross-Origin-Embedder-Policy': 'require-corp',
         'Cross-Origin-Resource-Policy': 'same-origin'
       });
+
+      // Inject Eaglercraft/WASM IndexedDB + localStorage Save Interceptor into HTML entry pages
+      if ((ext === 'html' || ext === 'htm') && res.hookScript) {
+        const htmlText = new TextDecoder().decode(res.buffer);
+        const injected = res.hookScript + htmlText;
+        resolve(new Response(injected, { status: 200, headers }));
+        return;
+      }
+
       resolve(new Response(res.buffer, { status: 200, headers }));
     };
 
