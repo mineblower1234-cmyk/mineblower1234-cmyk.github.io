@@ -1,4 +1,19 @@
 {
+  "name": "Pocket OS Beta v0.1.0",
+  "short_name": "Pocket OS",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0d131a",
+  "theme_color": "#0ea5e9",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,<svg xmlns='http://w3.org' viewBox='0 0 100 100'><rect width='100' height='100' rx='22' fill='%230ea5e9'/><text x='50' y='68' font-size='56' text-anchor='middle'>💠</text></svg>",
+      "sizes": "192x192",
+      "type": "image/svg+xml"
+    }
+  ]
+}
+{
   "name": "Pocket OS v7.0",
   "short_name": "Pocket OS",
   "start_url": "./index.html",
