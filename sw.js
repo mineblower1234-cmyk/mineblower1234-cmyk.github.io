@@ -1,4 +1,4 @@
-const CACHE_NAME = 'pocket-os-beta-0.1.1';
+const CACHE_NAME = 'pocket-os-beta-0.1.2';
 const ASSETS = ['./', './index.html', './style.css', './os-core.js', './apps.js', './apps-pro.js', './manifest.json'];
 
 const MIME_TYPES = {
@@ -13,6 +13,19 @@ const MIME_TYPES = {
   nes: 'application/octet-stream', sfc: 'application/octet-stream', smc: 'application/octet-stream',
   gba: 'application/octet-stream', n64: 'application/octet-stream', nds: 'application/octet-stream', zip: 'application/zip'
 };
+
+function withIsolationHeaders(response, overrideMime) {
+  const headers = new Headers(response.headers);
+  if (overrideMime) headers.set('Content-Type', overrideMime);
+  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  headers.set('Cross-Origin-Embedder-Policy', 'credentialless');
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers
+  });
+}
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE_NAME).then(c => c.addAll(ASSETS)));
@@ -33,6 +46,12 @@ self.addEventListener('fetch', e => {
   if (vfsIdx !== -1) {
     const relPath = decodeURIComponent(url.pathname.slice(vfsIdx + 5));
     e.respondWith(serveFromClientVFS(relPath));
+    return;
+  }
+  if (url.origin === self.location.origin) {
+    e.respondWith(
+      caches.match(e.request).then(cached => cached || fetch(e.request)).then(res => withIsolationHeaders(res))
+    );
     return;
   }
   e.respondWith(caches.match(e.request).then(cached => cached || fetch(e.request)));
@@ -58,13 +77,22 @@ async function serveFromClientVFS(relPath) {
       const headers = new Headers({
         'Content-Type': mime,
         'Cross-Origin-Opener-Policy': 'same-origin',
-        'Cross-Origin-Embedder-Policy': 'require-corp',
+        'Cross-Origin-Embedder-Policy': 'credentialless',
         'Cross-Origin-Resource-Policy': 'same-origin'
       });
 
       if ((ext === 'html' || ext === 'htm') && res.hookScript) {
         const htmlText = new TextDecoder().decode(res.buffer);
-        resolve(new Response(res.hookScript + htmlText, { status: 200, headers }));
+        // Inject inside <head> or <body> so <!doctype html> stays on line 1 (prevents Quirks Mode!)
+        let injected = htmlText;
+        if (/<head[^>]*>/i.test(htmlText)) {
+          injected = htmlText.replace(/<head[^>]*>/i, m => m + res.hookScript);
+        } else if (/<body[^>]*>/i.test(htmlText)) {
+          injected = htmlText.replace(/<body[^>]*>/i, m => m + res.hookScript);
+        } else {
+          injected = res.hookScript + htmlText;
+        }
+        resolve(new Response(injected, { status: 200, headers }));
         return;
       }
 
