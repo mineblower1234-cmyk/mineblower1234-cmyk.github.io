@@ -1,6 +1,7 @@
-// === OS-CORE.JS PART 1 ===
+// === OS-CORE.JS PART 1 (v0.1.1 FAST VFS + DIRECTORY CACHE) ===
 let zCounter = 10, windows = {}, activeWinId = null, db = null, currentWpUrl = null;
 let driveRootHandle = null, savedDriveHandle = null, ffVirtualFiles = null;
+let dirHandleCache = {};
 let currentWorkspace = 1;
 const GRID_PAD = 16, CELL_W = 94, CELL_H = 94;
 const OS_SUBFOLDERS = ['saves', 'websm', 'roms', 'html games'];
@@ -33,7 +34,6 @@ function snapToGrid(rawX, rawY, deskW, deskH) {
   return { x: GRID_PAD + col * CELL_W, y: GRID_PAD + row * CELL_H };
 }
 
-// IndexedDB v3
 const req = indexedDB.open('PocketOS_DB', 3);
 req.onupgradeneeded = e => {
   const d = e.target.result;
@@ -69,7 +69,6 @@ function migrateLegacyApps(done) {
   tx.onerror = done;
 }
 
-// Auto-Scaffold OS/ Folder Structure: saves, websm, roms, html games
 async function ensureOSStructure(selectedHandle) {
   let osDir = selectedHandle;
   if (selectedHandle.name.toLowerCase() !== 'os') {
@@ -79,6 +78,7 @@ async function ensureOSStructure(selectedHandle) {
     await osDir.getDirectoryHandle(sub, { create: true });
   }
   await (await osDir.getDirectoryHandle('saves', { create: true })).getDirectoryHandle('game_saves', { create: true });
+  dirHandleCache = {};
   return osDir;
 }
 
@@ -171,8 +171,15 @@ async function resolveDriveFile(relPath) {
     throw new Error('File not found in Firefox mount: ' + clean);
   }
   const parts = clean.split('/');
-  let dir = driveRootHandle;
-  for (let i = 0; i < parts.length - 1; i++) dir = await dir.getDirectoryHandle(parts[i]);
+  const folderKey = parts.slice(0, -1).join('/');
+  let dir = dirHandleCache[folderKey];
+  if (!dir) {
+    dir = driveRootHandle;
+    for (let i = 0; i < parts.length - 1; i++) {
+      dir = await dir.getDirectoryHandle(parts[i]);
+    }
+    dirHandleCache[folderKey] = dir;
+  }
   const fh = await dir.getFileHandle(parts[parts.length - 1]);
   return await fh.getFile();
 }
@@ -192,7 +199,6 @@ async function writeDriveFile(subFolder, fileName, data) {
   } catch (err) { return false; }
 }
 
-// Auto-Sync OS Settings, Shortcuts & Notes to OS/saves/state.json
 const syncStateToDrive = debounce(async () => {
   if (!driveRootHandle || driveRootHandle._isFirefoxFallback) return;
   const dump = {};
@@ -209,13 +215,15 @@ localStorage.setItem = function(k, v) {
   if (k && k.startsWith('pocket_')) syncStateToDrive();
 };
 
-// Eaglercraft / WASM / HTML Game IndexedDB + localStorage Save Interceptor
 function buildGameSaveHook(gameKey, savedJsonStr) {
   const safeKey = JSON.stringify(gameKey);
   const initialData = savedJsonStr || 'null';
   const sOpen = '<' + 'script>';
   const sClose = '</' + 'script>';
   return sOpen + `(function(){
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.register = function() { return Promise.resolve({}); };
+    }
     const GAME_KEY = ${safeKey};
     const SAVED = ${initialData};
     if (SAVED && SAVED.ls) {
@@ -224,7 +232,7 @@ function buildGameSaveHook(gameKey, savedJsonStr) {
     let syncTimer = null;
     function scheduleSync() {
       clearTimeout(syncTimer);
-      syncTimer = setTimeout(pushSaveSnapshot, 2500);
+      syncTimer = setTimeout(pushSaveSnapshot, 3000);
     }
     async function pushSaveSnapshot() {
       try {
